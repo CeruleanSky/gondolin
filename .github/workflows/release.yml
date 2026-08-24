@@ -51,17 +51,26 @@ jobs:
           body: |
             ## Gondolin ${{ steps.version.outputs.version }}
 
-            ### NPM Packages
+            Packages and binaries for this release are attached as GitHub Release assets (no npm publish).
 
-            ```bash
-            npm install @earendil-works/gondolin@${{ steps.npm_version.outputs.version }}
-            ```
+            ### Main package
 
-            Platform runner packages are published as optional dependencies for supported krun targets.
+            Download `earendil-works-gondolin-${{ steps.npm_version.outputs.version }}.tgz` from the assets below, then:
+
+                npm install ./earendil-works-gondolin-${{ steps.npm_version.outputs.version }}.tgz
+                # or
+                npm install https://github.com/${{ github.repository }}/releases/download/${{ steps.version.outputs.version }}/earendil-works-gondolin-${{ steps.npm_version.outputs.version }}.tgz
+
+            ### Platform krun runners (optional dependencies)
+
+            - `earendil-works-gondolin-krun-runner-linux-x64-${{ steps.npm_version.outputs.version }}.tgz`
+            - `earendil-works-gondolin-krun-runner-darwin-arm64-${{ steps.npm_version.outputs.version }}.tgz`
+
+            Install the matching runner the same way (local path or release URL).
 
             ### Sandbox Helpers
 
-            Sandbox helper binary bundles are published to `sandbox-helpers--${{ steps.npm_version.outputs.version }}` and registered in `builtin-sandbox-helper-registry.json`.
+            Sandbox helper binary bundles are published to tag `sandbox-helpers--${{ steps.npm_version.outputs.version }}` and registered in `builtin-sandbox-helper-registry.json`.
 
             ### Guest Images
 
@@ -79,13 +88,12 @@ jobs:
       version: ${{ needs.create-release.outputs.npm_version }}
       source_ref: ${{ needs.create-release.outputs.release_tag }}
 
-  publish-krun-runner:
-    name: Publish krun runner (${{ matrix.package_name }})
-    needs: [create-release, publish-sandbox-helpers]
+  build-krun-runner:
+    name: Build krun runner (${{ matrix.package_name }})
+    needs: [create-release]
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
-      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -93,9 +101,11 @@ jobs:
           - runner: ubuntu-latest
             package_dir: packages/gondolin-krun-runner-linux-x64
             package_name: '@earendil-works/gondolin-krun-runner-linux-x64'
+            artifact_name: krun-runner-linux-x64
           - runner: macos-14
             package_dir: packages/gondolin-krun-runner-darwin-arm64
             package_name: '@earendil-works/gondolin-krun-runner-darwin-arm64'
+            artifact_name: krun-runner-darwin-arm64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -105,7 +115,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org"
 
       - name: Install Zig
         run: scripts/install-zig.sh 0.16.0
@@ -149,30 +158,38 @@ jobs:
           fi
           echo "✅ Version matches: $PKG_VERSION"
 
-      - name: Smoke test packed package
+      - name: Pack package
+        id: pack
         run: |
           PKG_DIR="${{ matrix.package_dir }}"
           PKG_TGZ=$(cd "$PKG_DIR" && npm pack --silent)
-          PKG_PATH="$PWD/$PKG_DIR/$PKG_TGZ"
+          echo "tgz=$PKG_TGZ" >> $GITHUB_OUTPUT
+          echo "Packed: $PKG_DIR/$PKG_TGZ"
+          cp "$PKG_DIR/$PKG_TGZ" "./${{ matrix.artifact_name }}.tgz"
 
+      - name: Smoke test packed package
+        run: |
+          PKG_PATH="$PWD/${{ matrix.artifact_name }}.tgz"
           TMP_DIR=$(mktemp -d)
           cd "$TMP_DIR"
           npm init -y >/dev/null
           npm install "$PKG_PATH" >/dev/null
           ./node_modules/.bin/gondolin-krun-runner --version
 
-      - name: Publish runner package (with provenance)
-        run: |
-          cd "${{ matrix.package_dir }}"
-          npm publish --access public --provenance
+      - name: Upload packed runner artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_name }}.tgz
+          retention-days: 7
+          if-no-files-found: error
 
-  publish-npm:
-    name: Publish main package to NPM
-    needs: [create-release, publish-sandbox-helpers, publish-krun-runner]
+  build-main-package:
+    name: Build main package
+    needs: [create-release, publish-sandbox-helpers]
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -186,7 +203,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org"
 
       - name: Get version from tag
         id: tag_version
@@ -225,7 +241,58 @@ jobs:
       - name: Verify packaged CLI runtime
         run: node host/dist/bin/gondolin.js --help >/dev/null
 
-      - name: Publish to NPM (with provenance)
+      - name: Pack main package
         run: |
           cd host
-          npm publish --access public --provenance
+          PKG_TGZ=$(npm pack --silent)
+          echo "Packed: $PKG_TGZ"
+          cp "$PKG_TGZ" "../earendil-works-gondolin-${{ steps.tag_version.outputs.version }}.tgz"
+          cp "$PKG_TGZ" "../$PKG_TGZ"
+
+      - name: Upload packed main package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: main-package
+          path: |
+            earendil-works-gondolin-*.tgz
+          retention-days: 7
+          if-no-files-found: error
+
+  upload-release-assets:
+    name: Upload packages to GitHub Release
+    needs: [create-release, build-krun-runner, build-main-package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Flatten and list assets
+        run: |
+          mkdir -p upload
+          find release-assets/main-package -type f -name '*.tgz' -exec cp -f {} upload/ \;
+          find release-assets -type f -name 'krun-runner-*.tgz' -exec cp -f {} upload/ \;
+          echo "=== Assets to upload ==="
+          ls -la upload/
+          VERSION="${{ needs.create-release.outputs.npm_version }}"
+          if [ -f upload/krun-runner-linux-x64.tgz ]; then
+            mv upload/krun-runner-linux-x64.tgz \
+              "upload/earendil-works-gondolin-krun-runner-linux-x64-${VERSION}.tgz"
+          fi
+          if [ -f upload/krun-runner-darwin-arm64.tgz ]; then
+            mv upload/krun-runner-darwin-arm64.tgz \
+              "upload/earendil-works-gondolin-krun-runner-darwin-arm64-${VERSION}.tgz"
+          fi
+          echo "=== Final asset names ==="
+          ls -la upload/
+
+      - name: Attach assets to release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ needs.create-release.outputs.release_tag }}
+          files: |
+            upload/*.tgz
+          fail_on_unmatched_files: true
